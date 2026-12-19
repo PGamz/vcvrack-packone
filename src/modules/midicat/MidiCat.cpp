@@ -95,6 +95,13 @@ struct MidiCatModule : Module, StripIdFixModule, ModuleChangeListener {
 	/** [Stored to Json] */
 	bool overlayEnabled;
 
+	// FireVCV metadata is produced by the UI and sent by the DSP MIDI owner.
+	bool fireVcvNames = false;
+	struct FireName { unsigned char bytes[14]; unsigned char size; };
+	dsp::RingBuffer<FireName, 64> fireNameQueue;
+	midi::Message fireNameMessage;
+	unsigned fireNameDelay = 0;
+
 	/** [Stored to Json] */
 	bool midiResendPeriodically;
 	ClockDividerEx midiResendDivider;
@@ -177,6 +184,7 @@ struct MidiCatModule : Module, StripIdFixModule, ModuleChangeListener {
 		processDivider.setDivision(processDivision);
 		processDivider.reset();
 		overlayEnabled = true;
+		fireVcvNames = false;
 		clearMapsOnLoad = false;
 
 		parameterChangesDirect = false;
@@ -202,6 +210,13 @@ struct MidiCatModule : Module, StripIdFixModule, ModuleChangeListener {
 
 	void process(const ProcessArgs &args) override {
 		midiInputState.tick();
+		if (fireNameDelay > 0) --fireNameDelay;
+		if (!fireNameDelay && !fireNameQueue.empty()) {
+			FireName packet = fireNameQueue.shift();
+			fireNameMessage.bytes.assign(packet.bytes, packet.bytes + packet.size);
+			midiOutput.sendMessage(fireNameMessage);
+			fireNameDelay = unsigned(args.sampleRate * 0.02f);
+		}
 
 		// Aquire new MIDI messages from the queue. `msg` aliases the
 		// module-level scratch buffer so the audio thread never heap-allocates.
@@ -576,6 +591,7 @@ struct MidiCatModule : Module, StripIdFixModule, ModuleChangeListener {
 		json_object_set_new(rootJ, "locked", json_boolean(locked));
 		json_object_set_new(rootJ, "processDivision", json_integer(processDivision));
 		json_object_set_new(rootJ, "overlayEnabled", json_boolean(overlayEnabled));
+		json_object_set_new(rootJ, "fireVcvNames", json_boolean(fireVcvNames));
 		json_object_set_new(rootJ, "clearMapsOnLoad", json_boolean(clearMapsOnLoad));
 
 		json_object_set_new(rootJ, "parameterChangesDirect", json_boolean(parameterChangesDirect));
@@ -627,6 +643,8 @@ struct MidiCatModule : Module, StripIdFixModule, ModuleChangeListener {
 		if (processDivisionJ) setProcessDivision(json_integer_value(processDivisionJ));
 		json_t* overlayEnabledJ = json_object_get(rootJ, "overlayEnabled");
 		if (overlayEnabledJ) overlayEnabled = json_boolean_value(overlayEnabledJ);
+		json_t* fireNamesJ = json_object_get(rootJ, "fireVcvNames");
+		if (fireNamesJ) fireVcvNames = json_boolean_value(fireNamesJ);
 		json_t* clearMapsOnLoadJ = json_object_get(rootJ, "clearMapsOnLoad");
 		if (clearMapsOnLoadJ) clearMapsOnLoad = json_boolean_value(clearMapsOnLoadJ);
 
@@ -1344,6 +1362,56 @@ struct MidiCatChoice : MapModuleChoice<MAX_CHANNELS, MidiCatModule> {
 };
 
 struct MidiCatDisplay : MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatChoice>, OverlayMessageProvider {
+	// Refresh periodically as well as on changes, so a reconnected Fire recovers labels.
+	std::string fireLast[20];
+	double fireNextScan = 0, fireNextRefresh = 0;
+	void syncFireNames() {
+		if (!module->fireVcvNames || module->midiOutput.getDeviceId() < 0) {
+			fireNextRefresh = 0;
+			return;
+		}
+		double now = rack::system::getTime();
+		if (now < fireNextScan) return;
+		fireNextScan = now + 0.25;
+		if (now >= fireNextRefresh) {
+			for (auto& name : fireLast) name.clear();
+			fireNextRefresh = now + 10.;
+		}
+		std::string names[20];
+		const char* defaults[] = {"VOL", "PAN", "FLT", "RES", "SELECT"};
+		for (int i = 0; i < 20; ++i)
+			names[i] = i < 5 ? defaults[i] : std::string("P") + std::to_string(i % 5 + 1);
+		bool seen[20] = {};
+		for (int id = 0; id < module->mapLen; ++id) {
+			int cc = module->slots[id].cc.getCc();
+			int index = cc == 118 ? 4 : cc >= 16 && cc <= 19 ? cc - 16 : cc >= 20 && cc <= 34 ? cc - 15 : -1;
+			if (index < 0 || seen[index]) continue;
+			ParamQuantity* pq = choices[id]->getParamQuantity();
+			if (!pq) continue;
+			seen[index] = true;
+			std::string label = choices[id]->getSlotLabel();
+			if (label.empty()) label = pq->name;
+			std::string clean;
+			for (unsigned char c : label) {
+				if (c < 32 || c > 126) continue;
+				if (clean.size() == 6) break;
+				clean += char(c >= 'a' && c <= 'z' ? c - 32 : c);
+			}
+			if (!clean.empty()) names[index] = clean;
+		}
+		for (int i = 0; i < 20; ++i) {
+			if (names[i] == fireLast[i]) continue;
+			if (!module->fireNameQueue.capacity()) break;
+			MidiCatModule::FireName packet = {};
+			unsigned char header[] = {0xf0, 0x7d, 0x46, 0x56, 1, (unsigned char)(i / 5), (unsigned char)(i % 5)};
+			for (auto c : header) packet.bytes[packet.size++] = c;
+			for (auto c : names[i]) packet.bytes[packet.size++] = (unsigned char)c;
+			packet.bytes[packet.size++] = 0xf7;
+			module->fireNameQueue.push(packet);
+			fireLast[i] = names[i];
+		}
+	}
+
 	void step() override {
 		if (module) {
 			int mapLen = module->mapLen;
@@ -1353,6 +1421,7 @@ struct MidiCatDisplay : MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatCho
 			}
 		}
 		MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatChoice>::step();
+		if (module) syncFireNames();
 	}
 
 	int nextOverlayMessageId() override {
@@ -1970,6 +2039,7 @@ struct MidiCatBaseWidget : ThemedModuleWidget<MidiCatModule>, ParamWidgetContext
 			}
 		));
 		menu->addChild(createBoolPtrMenuItem("Status overlay", "", &module->overlayEnabled));
+		menu->addChild(createBoolPtrMenuItem("FireVCV automatic parameter names", "", &module->fireVcvNames));
 
 		menu->addChild(new MenuSeparator());
 		menu->addChild(createMenuItem("Clear all mappings", "", [=]() { module->clearMaps_WithLock(); }));
