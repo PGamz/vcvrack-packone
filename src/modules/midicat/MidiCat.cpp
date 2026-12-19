@@ -97,7 +97,7 @@ struct MidiCatModule : Module, StripIdFixModule, ModuleChangeListener {
 
 	// FireVCV metadata is produced by the UI and sent by the DSP MIDI owner.
 	bool fireVcvNames = false;
-	struct FireName { unsigned char bytes[14]; unsigned char size; };
+	struct FireName { unsigned char bytes[30]; unsigned char size; };
 	dsp::RingBuffer<FireName, 64> fireNameQueue;
 	midi::Message fireNameMessage;
 	unsigned fireNameDelay = 0;
@@ -1363,7 +1363,7 @@ struct MidiCatChoice : MapModuleChoice<MAX_CHANNELS, MidiCatModule> {
 
 struct MidiCatDisplay : MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatChoice>, OverlayMessageProvider {
 	// Refresh periodically as well as on changes, so a reconnected Fire recovers labels.
-	std::string fireLast[20];
+	std::string fireLast[20], fireMetaLast[20];
 	double fireNextScan = 0, fireNextRefresh = 0;
 	void syncFireNames() {
 		if (!module->fireVcvNames || module->midiOutput.getDeviceId() < 0) {
@@ -1375,9 +1375,15 @@ struct MidiCatDisplay : MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatCho
 		fireNextScan = now + 0.25;
 		if (now >= fireNextRefresh) {
 			for (auto& name : fireLast) name.clear();
+			for (auto& meta : fireMetaLast) meta.clear();
 			fireNextRefresh = now + 10.;
 		}
-		std::string names[20];
+		std::string names[20], meta[20];
+		for (auto& m : meta) m.assign(22, '\0');
+		auto ascii = [](const std::string& s, size_t limit) {
+			std::string out; for (unsigned char ch : s) { if (ch >= 32 && ch <= 126) out += char(ch); if (out.size() == limit) break; }
+			out.resize(limit, '\0'); return out;
+		};
 		const char* defaults[] = {"VOL", "PAN", "FLT", "RES", "SELECT"};
 		for (int i = 0; i < 20; ++i)
 			names[i] = i < 5 ? defaults[i] : std::string("P") + std::to_string(i % 5 + 1);
@@ -1398,6 +1404,8 @@ struct MidiCatDisplay : MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatCho
 				clean += char(c >= 'a' && c <= 'z' ? c - 32 : c);
 			}
 			if (!clean.empty()) names[index] = clean;
+            std::string model = pq->module && pq->module->model ? pq->module->model->name : "";
+            meta[index] = ascii(model, 12) + ascii(pq->getDisplayValueString() + pq->getUnit(), 10);
 		}
 		for (int i = 0; i < 20; ++i) {
 			if (names[i] == fireLast[i]) continue;
@@ -1409,7 +1417,18 @@ struct MidiCatDisplay : MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatCho
 			packet.bytes[packet.size++] = 0xf7;
 			module->fireNameQueue.push(packet);
 			fireLast[i] = names[i];
-		}
+        }
+        for (int i = 0; i < 20; ++i) {
+            if (meta[i] == fireMetaLast[i]) continue;
+            if (!module->fireNameQueue.capacity()) break;
+            MidiCatModule::FireName packet = {};
+            unsigned char header[] = {0xf0, 0x7d, 0x46, 0x56, 3, (unsigned char)(i / 5), (unsigned char)(i % 5)};
+            for (auto ch : header) packet.bytes[packet.size++] = ch;
+            for (auto ch : meta[i]) packet.bytes[packet.size++] = (unsigned char)ch;
+            packet.bytes[packet.size++] = 0xf7;
+            module->fireNameQueue.push(packet);
+            fireMetaLast[i] = meta[i];
+        }
 	}
 
 	void step() override {
@@ -2039,7 +2058,7 @@ struct MidiCatBaseWidget : ThemedModuleWidget<MidiCatModule>, ParamWidgetContext
 			}
 		));
 		menu->addChild(createBoolPtrMenuItem("Status overlay", "", &module->overlayEnabled));
-		menu->addChild(createBoolPtrMenuItem("FireVCV automatic parameter names", "", &module->fireVcvNames));
+		menu->addChild(createBoolPtrMenuItem("FireVCV automatic parameter feedback", "", &module->fireVcvNames));
 
 		menu->addChild(new MenuSeparator());
 		menu->addChild(createMenuItem("Clear all mappings", "", [=]() { module->clearMaps_WithLock(); }));
