@@ -1,3 +1,4 @@
+#include <cmath>
 #include "../../plugin.hpp"
 #include "../../utils/cursor.hpp"
 #include "../../vcv/api.hpp"
@@ -97,7 +98,8 @@ struct MidiCatModule : Module, StripIdFixModule, ModuleChangeListener {
 
 	// FireVCV metadata is produced by the UI and sent by the DSP MIDI owner.
 	bool fireVcvNames = false;
-	struct FireName { unsigned char bytes[30]; unsigned char size; };
+	bool pushVcvLcd = false;
+	struct FireName { unsigned char bytes[80]; unsigned char size; };
 	dsp::RingBuffer<FireName, 64> fireNameQueue;
 	midi::Message fireNameMessage;
 	unsigned fireNameDelay = 0;
@@ -185,6 +187,7 @@ struct MidiCatModule : Module, StripIdFixModule, ModuleChangeListener {
 		processDivider.reset();
 		overlayEnabled = true;
 		fireVcvNames = false;
+		pushVcvLcd = false;
 		clearMapsOnLoad = false;
 
 		parameterChangesDirect = false;
@@ -592,6 +595,7 @@ struct MidiCatModule : Module, StripIdFixModule, ModuleChangeListener {
 		json_object_set_new(rootJ, "processDivision", json_integer(processDivision));
 		json_object_set_new(rootJ, "overlayEnabled", json_boolean(overlayEnabled));
 		json_object_set_new(rootJ, "fireVcvNames", json_boolean(fireVcvNames));
+		json_object_set_new(rootJ, "pushVcvLcd", json_boolean(pushVcvLcd));
 		json_object_set_new(rootJ, "clearMapsOnLoad", json_boolean(clearMapsOnLoad));
 
 		json_object_set_new(rootJ, "parameterChangesDirect", json_boolean(parameterChangesDirect));
@@ -645,6 +649,8 @@ struct MidiCatModule : Module, StripIdFixModule, ModuleChangeListener {
 		if (overlayEnabledJ) overlayEnabled = json_boolean_value(overlayEnabledJ);
 		json_t* fireNamesJ = json_object_get(rootJ, "fireVcvNames");
 		if (fireNamesJ) fireVcvNames = json_boolean_value(fireNamesJ);
+		pushVcvLcd = json_boolean_value(json_object_get(rootJ, "pushVcvLcd"));
+		if (pushVcvLcd) fireVcvNames = false;
 		json_t* clearMapsOnLoadJ = json_object_get(rootJ, "clearMapsOnLoad");
 		if (clearMapsOnLoadJ) clearMapsOnLoad = json_boolean_value(clearMapsOnLoadJ);
 
@@ -1366,7 +1372,7 @@ struct MidiCatDisplay : MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatCho
 	std::string fireLast[20], fireMetaLast[20];
 	double fireNextScan = 0, fireNextRefresh = 0;
 	void syncFireNames() {
-		if (!module->fireVcvNames || module->midiOutput.getDeviceId() < 0) {
+		if (module->pushVcvLcd || !module->fireVcvNames || module->midiOutput.getDeviceId() < 0) {
 			fireNextRefresh = 0;
 			return;
 		}
@@ -1431,6 +1437,71 @@ struct MidiCatDisplay : MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatCho
         }
 	}
 
+	std::string pushLast[4];
+	double pushNextScan = 0, pushNextRefresh = 0;
+	int pushLastDevice = -1;
+	void syncPushLcd() {
+		int device = module->midiOutput.getDeviceId();
+		if (!module->pushVcvLcd || device < 0) {
+			pushNextRefresh = 0; pushLastDevice = -1; return;
+		}
+		double now = rack::system::getTime();
+		if (now < pushNextScan) return;
+		pushNextScan = now + 0.1;
+		if (device != pushLastDevice || now >= pushNextRefresh) {
+			for (auto& line : pushLast) line.clear();
+			pushNextRefresh = now + 2.; pushLastDevice = device;
+		}
+		std::string names[11], values[11], bars[8];
+		bool seen[11] = {};
+		auto field = [](const std::string& input, size_t width) {
+			std::string out;
+			for (unsigned char c : input) {
+				if (c >= 32 && c <= 126) out += char(c);
+				if (out.size() == width) break;
+			}
+			out.resize(width, ' '); return out;
+		};
+		for (int id = 0; id < module->mapLen; ++id) {
+			int i = module->slots[id].cc.getCc() - 64;
+			if (i < 0 || i >= 11 || seen[i]) continue;
+			ParamQuantity* pq = choices[id]->getParamQuantity();
+			if (!pq) continue;
+			seen[i] = true;
+			names[i] = choices[id]->getSlotLabel();
+			if (names[i].empty()) names[i] = pq->name;
+			float v = pq->getScaledValue();
+			if (!std::isfinite(v)) v = 0.f;
+			int percent = int(std::round(clamp(v, 0.f, 1.f) * 100.f));
+			values[i] = std::to_string(percent) + "%";
+			if (i < 8) {
+				int n = (percent * 8 + 50) / 100;
+				bars[i] = std::string(n, '=') + std::string(8-n, '-');
+			}
+		}
+		std::string lines[4];
+		for (int col = 0; col < 4; ++col) {
+			int i = col * 2;
+			lines[0] += field(names[i],8) + " " + field(names[i+1],8);
+			lines[1] += field(values[i],8) + " " + field(values[i+1],8);
+			lines[2] += field(bars[i],8) + " " + field(bars[i+1],8);
+		}
+		for (int i = 8; i < 11; ++i)
+			lines[3] += field(names[i], 11) + " " + field(values[i], 5);
+		lines[3] += field("PushVCV", 17);
+		for (int i = 0; i < 4; ++i) {
+			if (lines[i] == pushLast[i]) continue;
+			if (!module->fireNameQueue.capacity()) break;
+			MidiCatModule::FireName packet = {};
+			unsigned char header[] = {0xf0,0x47,0x7f,0x15,(unsigned char)(0x18+i),0,69,0};
+			for (auto c : header) packet.bytes[packet.size++] = c;
+			for (auto c : lines[i]) packet.bytes[packet.size++] = (unsigned char)c;
+			packet.bytes[packet.size++] = 0xf7;
+			module->fireNameQueue.push(packet);
+			pushLast[i] = lines[i];
+		}
+	}
+
 	void step() override {
 		if (module) {
 			int mapLen = module->mapLen;
@@ -1440,7 +1511,7 @@ struct MidiCatDisplay : MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatCho
 			}
 		}
 		MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatChoice>::step();
-		if (module) syncFireNames();
+		if (module) { syncFireNames(); syncPushLcd(); }
 	}
 
 	int nextOverlayMessageId() override {
@@ -2058,7 +2129,11 @@ struct MidiCatBaseWidget : ThemedModuleWidget<MidiCatModule>, ParamWidgetContext
 			}
 		));
 		menu->addChild(createBoolPtrMenuItem("Status overlay", "", &module->overlayEnabled));
-		menu->addChild(createBoolPtrMenuItem("FireVCV automatic parameter feedback", "", &module->fireVcvNames));
+		menu->addChild(createSubmenuItem("Controller feedback", "", [=](Menu* menu) {
+			menu->addChild(createMenuItem("Standard MIDI", CHECKMARK(!module->fireVcvNames && !module->pushVcvLcd), [=]() { module->fireVcvNames = false; module->pushVcvLcd = false; }));
+			menu->addChild(createMenuItem("FireVCV - OLED", CHECKMARK(module->fireVcvNames && !module->pushVcvLcd), [=]() { module->pushVcvLcd = false; module->fireVcvNames = true; }));
+			menu->addChild(createMenuItem("PushVCV - LCD", CHECKMARK(module->pushVcvLcd), [=]() { module->fireVcvNames = false; module->pushVcvLcd = true; }));
+		}));
 
 		menu->addChild(new MenuSeparator());
 		menu->addChild(createMenuItem("Clear all mappings", "", [=]() { module->clearMaps_WithLock(); }));
