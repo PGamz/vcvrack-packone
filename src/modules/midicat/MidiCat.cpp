@@ -1438,21 +1438,21 @@ struct MidiCatDisplay : MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatCho
 	}
 
 	std::string pushLast[4];
-	double pushNextScan = 0, pushNextRefresh = 0;
+	double pushNextScan = 0;
 	int pushLastDevice = -1;
 	void syncPushLcd() {
 		int device = module->midiOutput.getDeviceId();
 		if (!module->pushVcvLcd || device < 0) {
-			pushNextRefresh = 0; pushLastDevice = -1; return;
+			pushLastDevice = -1; return;
 		}
 		double now = rack::system::getTime();
 		if (now < pushNextScan) return;
 		pushNextScan = now + 0.1;
-		if (device != pushLastDevice || now >= pushNextRefresh) {
+		if (device != pushLastDevice) {
 			for (auto& line : pushLast) line.clear();
-			pushNextRefresh = now + 2.; pushLastDevice = device;
+			pushLastDevice = device;
 		}
-		std::string names[11], values[11], bars[8];
+		std::string names[11], values[11], models[11];
 		bool seen[11] = {};
 		auto field = [](const std::string& input, size_t width) {
 			std::string out;
@@ -1470,24 +1470,32 @@ struct MidiCatDisplay : MapModuleDisplay<MAX_CHANNELS, MidiCatModule, MidiCatCho
 			seen[i] = true;
 			names[i] = choices[id]->getSlotLabel();
 			if (names[i].empty()) names[i] = pq->name;
-			float v = pq->getScaledValue();
-			if (!std::isfinite(v)) v = 0.f;
-			int percent = int(std::round(clamp(v, 0.f, 1.f) * 100.f));
-			values[i] = std::to_string(percent) + "%";
-			if (i < 8) {
-				int n = (percent * 8 + 50) / 100;
-				bars[i] = std::string(n, '=') + std::string(8-n, '-');
+			models[i] = pq->module && pq->module->model ? pq->module->model->name : "";
+			std::string value = pq->getDisplayValueString();
+			std::string unit = pq->getUnit();
+			// Preserve the unit when the native eight-character field is narrow.
+			const size_t width = i < 8 ? 8 : 9;
+			if (value.size() + unit.size() > width && !unit.empty() && unit.size() < width) {
+				size_t available = width - unit.size();
+				if (value.find_first_not_of("0123456789+-.eE") == std::string::npos) {
+					for (int precision = 5; precision >= 1; --precision) {
+						std::string candidate = rack::string::f("%.*g", precision, double(pq->getDisplayValue()));
+						if (candidate.size() <= available) { value = candidate; break; }
+					}
+				}
+				if (value.size() > available) value = value.substr(0, available);
 			}
+			values[i] = value + unit;
 		}
 		std::string lines[4];
 		for (int col = 0; col < 4; ++col) {
 			int i = col * 2;
-			lines[0] += field(names[i],8) + " " + field(names[i+1],8);
-			lines[1] += field(values[i],8) + " " + field(values[i+1],8);
-			lines[2] += field(bars[i],8) + " " + field(bars[i+1],8);
+			lines[0] += field(models[i],8) + " " + field(models[i+1],8);
+			lines[1] += field(names[i],8) + " " + field(names[i+1],8);
+			lines[2] += field(values[i],8) + " " + field(values[i+1],8);
 		}
 		for (int i = 8; i < 11; ++i)
-			lines[3] += field(names[i], 11) + " " + field(values[i], 5);
+			lines[3] += field(names[i], 7) + " " + field(values[i], 9);
 		lines[3] += field("PushVCV", 17);
 		for (int i = 0; i < 4; ++i) {
 			if (lines[i] == pushLast[i]) continue;
